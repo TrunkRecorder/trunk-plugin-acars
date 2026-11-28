@@ -38,11 +38,7 @@ const DEDUPE_S: f64 = 1.0;
 
 fn matched_filter() -> &'static [f32] {
     static H: OnceLock<Vec<f32>> = OnceLock::new();
-    H.get_or_init(|| {
-        (0..MFLTLEN)
-            .map(|i| (PI * MSKFREQSPACE * i as f64 / ACARS_INTRATE / MFLTOVER as f64).sin() as f32)
-            .collect()
-    })
+    H.get_or_init(|| (0..MFLTLEN).map(|i| (PI * MSKFREQSPACE * i as f64 / ACARS_INTRATE / MFLTOVER as f64).sin() as f32).collect())
 }
 
 fn crc_table() -> &'static [u16; 256] {
@@ -283,7 +279,7 @@ fn check_block(body: &[u8], rel: &[f32], end: usize) -> Option<(Vec<u8>, u32)> {
     let extras: Vec<Option<(usize, usize)>> = std::iter::once(None).chain(crc_bits.into_iter().map(Some)).collect();
 
     let mut tries = 0;
-    for pick in 0..1usize << bad.len() * (SOFT_BITS - 1) {
+    for pick in 0..1usize << (bad.len() * (SOFT_BITS - 1)) {
         for extra in &extras {
             tries += 1;
             if tries > SOFT_TRIES {
@@ -397,7 +393,7 @@ impl Channel {
         self.hist = (self.hist << 1) | bit as u128;
         self.bits_seen += 1;
 
-        if self.bits_seen % 8 == 0 {
+        if self.bits_seen.is_multiple_of(8) {
             // power level EMA (last ~16 bytes)
             self.msk_pwr -= (1.0 / 16.0) * (self.msk_pwr - self.msk_mag * self.msk_mag);
             // outside messages: track the long-term noise floor, leaving the pre-key out
@@ -407,11 +403,11 @@ impl Channel {
             }
         }
 
-        if self.bits_seen >= HEADER_SPAN {
-            if let Some(inverted) = self.header_heard() {
-                self.start_block(inverted);
-                return;
-            }
+        if self.bits_seen >= HEADER_SPAN
+            && let Some(inverted) = self.header_heard()
+        {
+            self.start_block(inverted);
+            return;
         }
 
         if self.state == State::Body {
@@ -564,7 +560,7 @@ fn format_acars(raw: &[u8], lvl: f64, nf: f64) -> Message {
     label.push(raw[9] as char);
     label.push(if raw[10] == 0x7f { 'd' } else { raw[10] as char });
     let bid = raw[11];
-    let down = (b'0'..=b'9').contains(&bid);
+    let down = bid.is_ascii_digit();
 
     let mut text = String::new();
     let mut msg_no = String::new();

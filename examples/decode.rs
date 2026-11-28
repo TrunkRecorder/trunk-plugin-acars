@@ -16,7 +16,10 @@ fn main() {
         a.flush(&mut out);
         println!("{path}: {} message(s)", out.len());
         for m in out {
-            println!("  mode {} reg {} flight {} label {} block {:?} ack {:?} msg {} more {}: {:?}", m.mode, m.registration, m.flight, m.label, m.block_id, m.ack, m.message_no, m.more, m.text);
+            println!(
+                "  mode {} reg {} flight {} label {} block {:?} ack {:?} msg {} more {}: {:?}",
+                m.mode, m.registration, m.flight, m.label, m.block_id, m.ack, m.message_no, m.more, m.text
+            );
         }
     }
 }

@@ -39,3 +39,9 @@ own look in the folder `TEST_CAPTURES` names.
 
 The decoder is a Rust port of ArgusRF's `acars.ts`, itself a port of acarsdec's `msk.c` and
 `acars.c`: resampled to 12 kHz, so the matched filter and PLL constants carry over.
+
+## Licence
+
+GPL-2.0-or-later (see LICENSE), as [acarsdec](https://github.com/TLeconte/acarsdec) (Thierry
+Leconte, GPL-2.0), from which the demodulator, frame decoder and error correction are ported, by
+way of ArgusRF's TypeScript port.

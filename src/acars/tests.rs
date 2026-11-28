@@ -18,17 +18,8 @@ pub(crate) struct Fields {
     etb: bool,
 }
 
-pub(crate) const MSG: Fields = Fields {
-    mode: '2',
-    reg: "N817NN",
-    ack: 0x15,
-    label: "H1",
-    bid: '2',
-    text: "HELLO FROM ACARS SIM",
-    msg_no: "M01A",
-    flight: "UAL123",
-    etb: false,
-};
+pub(crate) const MSG: Fields =
+    Fields { mode: '2', reg: "N817NN", ack: 0x15, label: "H1", bid: '2', text: "HELLO FROM ACARS SIM", msg_no: "M01A", flight: "UAL123", etb: false };
 
 fn with_odd_parity(v: u8) -> u8 {
     let v = v & 0x7f;
@@ -318,7 +309,7 @@ fn two_messages_separated_by_silence() {
 
     // and with only zeros between, no flush
     let mut both = e1.clone();
-    both.extend(std::iter::repeat(0.0f32).take(22050 / 2));
+    both.extend(std::iter::repeat_n(0.0f32, 22050 / 2));
     both.extend(&e2);
     let msgs = decode_all(22050.0, &both, 1000);
     assert_eq!(msgs.len(), 2, "{msgs:?}");
@@ -363,10 +354,7 @@ fn real_capture_if_present() {
     assert!(data.len() > 44 && &data[0..4] == b"RIFF");
     let rate = u32::from_le_bytes(data[24..28].try_into().unwrap()) as f64;
     let ch = u16::from_le_bytes(data[22..24].try_into().unwrap()) as usize;
-    let samples: Vec<f32> = data[44..]
-        .chunks_exact(2 * ch)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
-        .collect();
+    let samples: Vec<f32> = data[44..].chunks_exact(2 * ch).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
     let msgs = decode_all(rate, &samples, 4096);
     assert!(!msgs.is_empty(), "no messages decoded from {path}");
 }
@@ -461,9 +449,7 @@ fn noise_with_an_unmodulated_carrier_gives_no_messages() {
         let mut n = Noise(seed);
         // a steady mark tone (all ones) and a steady space tone, each with noise on it
         for tone in [2400.0, 1200.0] {
-            let env: Vec<f32> = (0..22050 * 5)
-                .map(|i| (0.9 * (2.0 * PI * tone * i as f64 / 22050.0).sin() + n.gauss() * level) as f32)
-                .collect();
+            let env: Vec<f32> = (0..22050 * 5).map(|i| (0.9 * (2.0 * PI * tone * i as f64 / 22050.0).sin() + n.gauss() * level) as f32).collect();
             let msgs = decode_all(22050.0, &env, 1000);
             assert!(msgs.is_empty(), "{tone} Hz with noise at {level}: {msgs:?}");
         }
@@ -482,14 +468,13 @@ fn acarsdecs_sample_gives_what_acarsdec_gave() {
     let heard = |ch: u32| -> Vec<(char, String, String, String, Option<char>, String, String)> {
         let data = std::fs::read(format!("{dir}/acars-test-ch{ch}.wav")).unwrap();
         let rate = u32::from_le_bytes(data[24..28].try_into().unwrap()) as f64;
-        let samples: Vec<f32> = data[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
-        decode_all(rate, &samples, 4096)
-            .into_iter()
-            .map(|m| (m.mode, m.registration, m.flight, m.label, m.ack, m.message_no, m.text))
-            .collect()
+        let samples: Vec<f32> = data[44..].as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        decode_all(rate, &samples, 4096).into_iter().map(|m| (m.mode, m.registration, m.flight, m.label, m.ack, m.message_no, m.text)).collect()
     };
     let one = |mode, reg: &str, flight: &str, label: &str, ack, no: &str| (mode, reg.to_string(), flight.to_string(), label.to_string(), ack, no.to_string());
-    let strip = |v: Vec<(char, String, String, String, Option<char>, String, String)>| v.into_iter().map(|(a, b, c, d, e, f, _)| (a, b, c, d, e, f)).collect::<Vec<_>>();
+    let strip = |v: Vec<(char, String, String, String, Option<char>, String, String)>| {
+        v.into_iter().map(|(a, b, c, d, e, f, _)| (a, b, c, d, e, f)).collect::<Vec<_>>()
+    };
 
     let ch1 = heard(1);
     assert!(ch1[0].6.starts_with("#DFB"), "{:?}", ch1[0].6);

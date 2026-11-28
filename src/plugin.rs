@@ -46,7 +46,12 @@ impl Plugin for AcarsPlugin {
             self.streams.retain(|_, s| s.touched.elapsed() < STALE);
         }
         let TapData::Pcm { rate, samples } = &chunk.data else { return };
-        let s = self.streams.entry(chunk.stream).or_insert_with(|| Stream { decoder: Acars::new(*rate as f64), call_id: None, held: Vec::new(), touched: Instant::now() });
+        let s = self.streams.entry(chunk.stream).or_insert_with(|| Stream {
+            decoder: Acars::new(*rate as f64),
+            call_id: None,
+            held: Vec::new(),
+            touched: Instant::now(),
+        });
         s.touched = Instant::now();
         s.call_id = chunk.call_id.or(s.call_id);
         // (Full scale as ±1, as the decoder's levels are.)
@@ -65,10 +70,10 @@ impl Plugin for AcarsPlugin {
             let over = s.held.len().saturating_sub(HELD_MOST);
             s.held.drain(..over);
         }
-        if chunk.last {
-            if let Some(s) = self.streams.remove(&chunk.stream).filter(|s| !s.held.is_empty()) {
-                self.host.debug(format!("{} {:.4} MHz: {} messages with no call to go with", chunk.short_name, chunk.freq_hz / 1e6, s.held.len()));
-            }
+        if chunk.last
+            && let Some(s) = self.streams.remove(&chunk.stream).filter(|s| !s.held.is_empty())
+        {
+            self.host.debug(format!("{} {:.4} MHz: {} messages with no call to go with", chunk.short_name, chunk.freq_hz / 1e6, s.held.len()));
         }
     }
 }
@@ -76,13 +81,24 @@ impl Plugin for AcarsPlugin {
 /// A decoded message as the recorder's `acars` product has it.
 fn message(m: Message) -> AcarsMessage {
     let one = |c: Option<char>| c.map(String::from).unwrap_or_default();
-    AcarsMessage { mode: m.mode.to_string(), registration: m.registration, flight: m.flight, label: m.label, block_id: one(m.block_id), ack: one(m.ack), message_no: m.message_no, text: m.text, more: m.more, errors: m.errors }
+    AcarsMessage {
+        mode: m.mode.to_string(),
+        registration: m.registration,
+        flight: m.flight,
+        label: m.label,
+        block_id: one(m.block_id),
+        ack: one(m.ack),
+        message_no: m.message_no,
+        text: m.text,
+        more: m.more,
+        errors: m.errors,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::acars::tests::{envelope_at, signs_for, MSG};
+    use crate::acars::tests::{MSG, envelope_at, signs_for};
     use trunk_recorder_plugin::{HostMessage, ProductData, testing};
 
     /// A message on the tap, in chunks at the tap's rate and scale: a product of the call.
@@ -122,6 +138,18 @@ mod tests {
         assert_eq!(made.len(), 1, "{made:?}");
         assert_eq!((made[0].call_id, made[0].kind()), (Some(12), "acars"));
         let ProductData::Acars(a) = &made[0].data else { panic!("{:?}", made[0].data) };
-        assert_eq!((a.mode.as_str(), a.registration.as_str(), a.flight.as_str(), a.label.as_str(), a.block_id.as_str(), a.message_no.as_str(), a.text.as_str(), a.more), ("2", "N817NN", "UAL123", "H1", "2", "M01A", "HELLO FROM ACARS SIM", false));
+        assert_eq!(
+            (
+                a.mode.as_str(),
+                a.registration.as_str(),
+                a.flight.as_str(),
+                a.label.as_str(),
+                a.block_id.as_str(),
+                a.message_no.as_str(),
+                a.text.as_str(),
+                a.more
+            ),
+            ("2", "N817NN", "UAL123", "H1", "2", "M01A", "HELLO FROM ACARS SIM", false)
+        );
     }
 }

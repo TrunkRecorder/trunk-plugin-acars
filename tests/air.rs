@@ -1,7 +1,7 @@
 //! Taps recorded off the air (tests/air: `am.envelope`, 60 s of 130.025, 131.125 and 131.55 MHz
 //! near DCA on 2026-11-28, on an RTL-SDR): what decodes of them must not get worse.
 
-use trunk_plugin_acars::{wav, Acars, Message};
+use trunk_plugin_acars::{Acars, Message, wav};
 
 fn decode(name: &str) -> Vec<Message> {
     let (rate, pcm) = wav::read(&format!("{}/tests/air/{name}", env!("CARGO_MANIFEST_DIR"))).expect("a 16-bit mono WAV");
