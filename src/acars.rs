@@ -7,8 +7,11 @@
 //! rate acarsdec's constants are tuned for), runs the demod verbatim and checks frames.
 //!
 //! Streaming: input arrives in chunks. The original tries four sub-sample resampling
-//! phases (0, 0.5, 0.25, 0.75) over a whole buffer; here the four run in parallel as
-//! independent demodulators and a message found by more than one is emitted once.
+//! phases over a whole buffer; here eight demodulators run in parallel, their carrier loops
+//! and bit clocks starting an eighth of a turn apart, and a message found by more than one is
+//! emitted once. They run from the first sample and the header (with its pre-key) is looked
+//! for among the bits, with a few bit errors allowed. A block failing parity or CRC is
+//! repaired where it can be (acarsdec's single-bit fixes, then the least reliable bits).
 
 use std::f64::consts::PI;
 use std::sync::OnceLock;
@@ -26,8 +29,8 @@ const MFLTLEN: usize = BITLEN * MFLTOVER + 1;
 const PLLKI: f64 = 71e-7 / BITLEN as f64;
 const PLLKP: f64 = 60e-3 / BITLEN as f64;
 
-/// Starting phases tried by the original, as parallel candidates.
-const PHASES: [f64; 4] = [0.0, 0.5, 0.25, 0.75];
+/// Candidates: carrier loop (and bit clock) starting phases, in eighths of a turn.
+const PHASES: usize = 8;
 /// Time constant of the DC blocker in front of the resampler, seconds.
 const DC_TAU: f64 = 0.05;
 /// A message with identical content seen again within this long is a duplicate, seconds.
@@ -67,11 +70,6 @@ fn parity8(x: u8) -> bool {
     x.count_ones() & 1 == 1
 }
 
-/// ffs(): 1-based index of the lowest set bit, 0 when none.
-fn ffs(x: u8) -> u32 {
-    if x == 0 { 0 } else { x.trailing_zeros() + 1 }
-}
-
 const SYN: u8 = 0x16;
 const SOH: u8 = 0x01;
 const STX: u8 = 0x02;
@@ -100,7 +98,7 @@ pub struct Message {
     pub text: String,
     /// Ended with ETB: more blocks follow.
     pub more: bool,
-    /// Always 0: the original has no error correction, a frame failing parity/CRC is dropped.
+    /// Bits flipped to make the block pass parity and CRC; 0 when it did as received.
     pub errors: u32,
     /// Added: signal power level from the demod's EMA, dB (relative to the input scale).
     pub level_db: f32,
@@ -123,22 +121,200 @@ impl Message {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum State {
-    Prekey,
-    Sync,
-    Soh1,
-    Txt,
-    Crc1,
-    Crc2,
-    End,
+/// The 40 bits that open a block, in the order they arrive (each byte least significant bit
+/// first): '+'|0x80, '*', SYN, SYN, SOH. The oldest bit is the most significant of 40.
+const HEADER: u64 = {
+    let bytes = [0x2b | 0x80, 0x2a, SYN, SYN, SOH];
+    let mut h = 0u64;
+    let mut i = 0;
+    while i < 40 {
+        h |= (((bytes[i / 8] >> (i % 8)) & 1) as u64) << (39 - i);
+        i += 1;
+    }
+    h
+};
+const HEADER_MASK: u64 = (1 << 40) - 1;
+/// Bit errors tolerated in the header.
+const HEADER_ERRORS: u32 = 3;
+/// Of the 64 bits before the header (the 0xFF pre-key), this many must be marks.
+const PREKEY_MIN: u32 = 56;
+/// Bits kept before a header can be recognised: 64 pre-key and the 40 of the header.
+const HEADER_SPAN: u64 = 104;
+
+/// Most combinations of bit flips the soft repair tries on a block.
+const SOFT_TRIES: usize = 64;
+/// Most bytes failing parity that the soft repair takes on.
+const SOFT_MAX_BAD: usize = 8;
+/// Weakest bits tried in each byte failing parity.
+const SOFT_BITS: usize = 2;
+/// Weakest bits of the two CRC bytes of which one may be flipped.
+const SOFT_CRC_BITS: usize = 4;
+/// Most bytes failing parity that acarsdec's hard repair takes on.
+const HARD_MAX_BAD: usize = 3;
+
+/// acarsdec's `syndrom`: the CRC residue a single flipped bit leaves, indexed
+/// `8 * (bytes after it, CRC included) + bit`; the CRC bytes' own bits come first.
+fn syndromes() -> &'static [u16] {
+    static T: OnceLock<Vec<u16>> = OnceLock::new();
+    T.get_or_init(|| {
+        let mut t = vec![0u16; (TXTMAXLEN + 4) * 8];
+        for bit in 0..8 {
+            t[bit] = update_crc16(0, 1 << bit);
+        }
+        for pos in 1..TXTMAXLEN + 4 {
+            for bit in 0..8 {
+                t[pos * 8 + bit] = update_crc16(t[(pos - 1) * 8 + bit], 0);
+            }
+        }
+        t
+    })
 }
 
-struct RawBlock {
-    raw: Vec<u8>,
-    crc: [u8; 2],
-    lvl: f64,
-    nf: f64,
+/// Force STX/ETX on the SOT byte (acars.c), then CRC over the text and the two CRC bytes: 0 when good.
+fn block_crc(raw: &[u8], crc: [u8; 2]) -> u16 {
+    let mut c = 0u16;
+    for &b in raw {
+        c = update_crc16(c, b);
+    }
+    update_crc16(update_crc16(c, crc[0]), crc[1])
+}
+
+/// acarsdec `fixprerr`: undo single-bit errors in the bytes failing parity, one flip each, so
+/// the CRC comes out right (or off by a bit of its own bytes). Flips `raw` when it succeeds.
+fn fix_parity(raw: &mut [u8], crc: u16, bad: &[usize]) -> bool {
+    let syn = syndromes();
+    let Some((&k, rest)) = bad.split_first() else {
+        return crc == 0 || syn[..16].contains(&crc);
+    };
+    for i in 0..8 {
+        if fix_parity(raw, crc ^ syn[i + 8 * (raw.len() - k + 1)], rest) {
+            raw[k] ^= 1 << i;
+            return true;
+        }
+    }
+    false
+}
+
+/// acarsdec `fixdberr`: parity is clean but the CRC is not. Either the CRC bytes themselves
+/// are off by a bit, or one byte has two flipped bits.
+fn fix_double(raw: &mut [u8], crc: u16) -> bool {
+    let syn = syndromes();
+    if syn[..16].contains(&crc) {
+        return true;
+    }
+    for k in 0..raw.len() {
+        let bo = 8 * (raw.len() - k + 1);
+        for i in 0..8 {
+            for j in 0..8 {
+                if i != j && crc ^ syn[i + bo] ^ syn[j + bo] == 0 {
+                    raw[k] ^= (1 << i) ^ (1 << j);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A repaired block must still look like ACARS: a printable mode, an aircraft address of
+/// letters, digits, '-' and '.', a label of printable characters (or DEL) and a printable ack.
+fn plausible(raw: &[u8]) -> bool {
+    let raw: Vec<u8> = raw.iter().take(TXTMINLEN).map(|b| b & 0x7f).collect();
+    let printable = |b: u8| (0x20..0x7f).contains(&b);
+    printable(raw[0])
+        && raw[1..8].iter().all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && (printable(raw[8]) || raw[8] == 0x15)
+        && printable(raw[9])
+        && (printable(raw[10]) || raw[10] == DEL)
+        && (printable(raw[11]) || raw[11] == 0)
+}
+
+/// Parity of every byte, the SOT byte aside, and the bad ones' positions.
+fn parity_errors(raw: &[u8]) -> Vec<usize> {
+    (0..raw.len()).filter(|&i| i != 12 && !parity8(raw[i])).collect()
+}
+
+fn force_sot(raw: &mut [u8]) {
+    raw[12] &= ETX | STX;
+    raw[12] |= ETX & STX;
+}
+
+/// Parity + CRC check (acars.c blk_thread) with repair. `body` holds the bytes after the
+/// header up to the two CRC bytes after the end mark at `end`; `rel` is the reliability of
+/// each bit of it (eight per byte). Returns the corrected bytes and how many bits were flipped.
+fn check_block(body: &[u8], rel: &[f32], end: usize) -> Option<(Vec<u8>, u32)> {
+    let mut raw = body[..=end].to_vec();
+    let crc = [body[end + 1], body[end + 2]];
+    if raw.len() < TXTMINLEN {
+        return None;
+    }
+    force_sot(&mut raw);
+    let bad = parity_errors(&raw);
+    let c = block_crc(&raw, crc);
+    if bad.is_empty() && c == 0 {
+        return Some((raw, 0));
+    }
+
+    // acarsdec's repair: one flip in each byte failing parity, or a double flip in one byte
+    if bad.len() <= HARD_MAX_BAD {
+        let mut fixed = raw.clone();
+        let ok = if bad.is_empty() { fix_double(&mut fixed, c) } else { fix_parity(&mut fixed, c, &bad) };
+        if ok && parity_errors(&fixed).is_empty() && plausible(&fixed) {
+            let flips = fixed.iter().zip(&raw).map(|(a, b)| (a ^ b).count_ones()).sum::<u32>();
+            let left = (block_crc(&fixed, crc) != 0) as u32;
+            return Some((fixed, flips + left));
+        }
+    }
+
+    // soft repair: flip the least reliable bits
+    if bad.len() > SOFT_MAX_BAD {
+        return None;
+    }
+    let weakest = |k: usize, n: usize| {
+        let mut order: Vec<usize> = (0..8).collect();
+        order.sort_by(|&a, &b| rel[8 * k + a].total_cmp(&rel[8 * k + b]));
+        order.truncate(n);
+        order
+    };
+    let options: Vec<Vec<usize>> = bad.iter().map(|&k| weakest(k, SOFT_BITS)).collect();
+    let mut crc_bits: Vec<(usize, usize)> = (end + 1..end + 3).flat_map(|k| (0..8).map(move |b| (k, b))).collect();
+    crc_bits.sort_by(|a, b| rel[8 * a.0 + a.1].total_cmp(&rel[8 * b.0 + b.1]));
+    crc_bits.truncate(SOFT_CRC_BITS);
+    let extras: Vec<Option<(usize, usize)>> = std::iter::once(None).chain(crc_bits.into_iter().map(Some)).collect();
+
+    let mut tries = 0;
+    for pick in 0..1usize << bad.len() * (SOFT_BITS - 1) {
+        for extra in &extras {
+            tries += 1;
+            if tries > SOFT_TRIES {
+                return None;
+            }
+            let mut a = raw.clone();
+            let mut tail = crc;
+            for (n, &k) in bad.iter().enumerate() {
+                // first byte failing parity varies slowest
+                let shift = (bad.len() - 1 - n) * (SOFT_BITS - 1);
+                a[k] ^= 1 << options[n][(pick >> shift) & (SOFT_BITS - 1)];
+            }
+            let mut flips = bad.len() as u32;
+            if let Some((k, b)) = *extra {
+                tail[k - end - 1] ^= 1 << b;
+                flips += 1;
+            }
+            if parity_errors(&a).is_empty() && block_crc(&a, tail) == 0 && plausible(&a) {
+                return Some((a, flips));
+            }
+        }
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum State {
+    /// Looking for the header.
+    Search,
+    /// Collecting a block's bytes.
+    Body,
 }
 
 /// One ACARS channel: the MSK demod state and frame state machine (acarsdec `channel_t`).
@@ -154,54 +330,126 @@ struct Channel {
     msk_mag: f64,
     msk_pwr: f64,
     msk_nf: f64,
+    /// The last 128 demodulated bits, the newest in the lowest bit, before any inversion.
+    hist: u128,
+    bits_seen: u64,
     outbits: u8,
     nbits: u32,
     state: State,
-    count: i32,
-    blk: Option<RawBlock>,
+    /// The header was heard upside down.
+    inverted: bool,
+    /// The block's bytes so far (after the header) and the reliability of each of their bits.
+    body: Vec<u8>,
+    rel: Vec<f32>,
+    /// Positions of bytes that could be the block's ETX/ETB, first two only.
+    ends: Vec<usize>,
+    lvl: f64,
+    nf: f64,
     messages: Vec<Message>,
     #[cfg(test)]
     raw_out: Option<Vec<u8>>,
 }
 
 impl Channel {
+    #[cfg(test)]
     fn new() -> Self {
+        Channel::at_phase(0.0)
+    }
+
+    /// A channel whose carrier loop and bit clock start at `phase` radians.
+    fn at_phase(phase: f64) -> Self {
         Channel {
             inb_re: [0.0; BITLEN],
             inb_im: [0.0; BITLEN],
             idx: 0,
-            msk_phi: 0.0,
+            msk_phi: phase,
             msk_dphi: 0.0,
             msk_df: 0.0,
-            msk_clk: 0.0,
+            msk_clk: phase,
             msk_s: 0,
             msk_mag: 0.0,
             msk_pwr: 0.0,
             msk_nf: 0.0,
+            hist: 0,
+            bits_seen: 0,
             outbits: 0,
             nbits: 8,
-            state: State::Prekey,
-            count: 0,
-            blk: None,
+            state: State::Search,
+            inverted: false,
+            body: Vec::new(),
+            rel: Vec::new(),
+            ends: Vec::new(),
+            lvl: 0.0,
+            nf: 0.0,
             messages: Vec::new(),
             #[cfg(test)]
             raw_out: None,
         }
     }
 
-    fn putbit(&mut self, v: f64) {
+    /// One demodulated bit and how sure the matched filter was of it.
+    fn putbit(&mut self, v: f64, rel: f64) {
         #[cfg(test)]
         if let Some(r) = self.raw_out.as_mut() {
             r.push((v > 0.0) as u8);
         }
-        self.outbits >>= 1;
-        if v > 0.0 {
-            self.outbits |= 0x80;
+        let bit = v > 0.0;
+        self.hist = (self.hist << 1) | bit as u128;
+        self.bits_seen += 1;
+
+        if self.bits_seen % 8 == 0 {
+            // power level EMA (last ~16 bytes)
+            self.msk_pwr -= (1.0 / 16.0) * (self.msk_pwr - self.msk_mag * self.msk_mag);
+            // outside messages: track the long-term noise floor, leaving the pre-key out
+            let last = self.hist as u8;
+            if self.state == State::Search && last != 0x00 && last != 0xff {
+                self.msk_nf -= 1e-4 * (self.msk_nf - self.msk_mag);
+            }
         }
-        self.nbits -= 1;
-        if self.nbits == 0 {
-            self.decode_byte();
+
+        if self.bits_seen >= HEADER_SPAN {
+            if let Some(inverted) = self.header_heard() {
+                self.start_block(inverted);
+                return;
+            }
         }
+
+        if self.state == State::Body {
+            self.rel.push(rel as f32);
+            self.outbits >>= 1;
+            if bit != self.inverted {
+                self.outbits |= 0x80;
+            }
+            self.nbits -= 1;
+            if self.nbits == 0 {
+                self.nbits = 8;
+                self.byte(self.outbits);
+            }
+        }
+    }
+
+    /// The header and its pre-key in the recent bits, either way up: which way up it was.
+    fn header_heard(&self) -> Option<bool> {
+        for inverted in [false, true] {
+            let h = if inverted { !self.hist } else { self.hist };
+            let errors = ((h as u64 & HEADER_MASK) ^ HEADER).count_ones();
+            if errors <= HEADER_ERRORS && ((h >> 40) as u64).count_ones() >= PREKEY_MIN {
+                return Some(inverted);
+            }
+        }
+        None
+    }
+
+    fn start_block(&mut self, inverted: bool) {
+        self.state = State::Body;
+        self.inverted = inverted;
+        self.body.clear();
+        self.rel.clear();
+        self.ends.clear();
+        self.outbits = 0;
+        self.nbits = 8;
+        self.lvl = 10.0 * self.msk_pwr.max(1e-12).log10();
+        self.nf = 20.0 * self.msk_nf.max(1e-12).log10();
     }
 
     /// Port of msk.c demodMSK for one envelope sample at 12 kHz.
@@ -250,17 +498,13 @@ impl Channel {
                 dphi = if vo >= 0.0 { v_im } else { -v_im };
             }
 
-            self.putbit(if self.msk_s & 2 != 0 { -vo } else { vo });
+            // how sure the bit is: the amplitude it was read at, before normalising
+            self.putbit(if self.msk_s & 2 != 0 { -vo } else { vo }, lvl * vo.abs());
             self.msk_s = self.msk_s.wrapping_add(1);
 
-            // Lock the PLL only once the ACARS header is being heard.
-            if self.state != State::Prekey || self.count != 0 {
-                self.msk_df += PLLKI * dphi;
-                self.msk_dphi = self.msk_df + PLLKP * dphi;
-            } else {
-                self.msk_df = 0.0;
-                self.msk_dphi = 0.0;
-            }
+            // the carrier loop runs from the first sample: the header is found among the bits
+            self.msk_df += PLLKI * dphi;
+            self.msk_dphi = self.msk_df + PLLKP * dphi;
         }
 
         // VCO
@@ -276,165 +520,27 @@ impl Channel {
         self.idx = (self.idx + 1) % BITLEN;
     }
 
-    fn reset_acars(&mut self) {
-        self.state = State::Prekey;
-        self.msk_df = 0.0;
-        self.nbits = 8;
-        self.count = 0;
-    }
-
-    /// Port of acars.c decodeAcars, the frame-alignment state machine.
-    fn decode_byte(&mut self) {
-        let mag = self.msk_mag;
-        let r = self.outbits;
-
-        self.nbits = 8;
-
-        // power level EMA (last ~16 bytes)
-        self.msk_pwr -= (1.0 / 16.0) * (self.msk_pwr - mag * mag);
-
-        match self.state {
-            State::Prekey => {
-                if self.count >= 12 && r != 0xff {
-                    // first non-0xFF byte after a run of them: attempt to lock on '+'|0x80
-                    let q = !r;
-                    let l = ffs(q);
-                    self.count = 0;
-                    self.state = State::Sync;
-
-                    if l < 3 {
-                        // already eaten into the '+': re-align to check '*' next
-                        self.nbits = 6 | (r & 0x01) as u32;
-                        self.count = 1;
-                    } else if l > 3 {
-                        self.nbits = l - 3;
-                    } else {
-                        self.handle_sync(r);
-                    }
-                    return;
-                }
-                if r == 0x00 {
-                    self.count -= 1;
-                    if self.count <= -10 {
-                        self.msk_s ^= 2; // inverted polarity
-                        self.count = -self.count;
-                    }
-                } else if r == 0xff {
-                    self.count += 1;
-                } else {
-                    // outside messages: track the long-term noise floor
-                    self.msk_nf -= 1e-4 * (self.msk_nf - mag);
-                    self.count = 0;
-                }
-            }
-            State::Sync => self.handle_sync(r),
-            State::Soh1 => {
-                if r == SOH {
-                    self.blk = Some(RawBlock {
-                        raw: Vec::new(),
-                        crc: [0, 0],
-                        lvl: 10.0 * self.msk_pwr.max(1e-12).log10(),
-                        nf: 20.0 * self.msk_nf.max(1e-12).log10(),
-                    });
-                    self.state = State::Txt;
-                } else {
-                    self.reset_acars();
-                }
-            }
-            State::Txt => {
-                let blk = self.blk.as_mut().unwrap();
-                if blk.raw.len() >= TXTMAXLEN {
-                    self.reset_acars();
-                    return;
-                }
-                blk.raw.push(r);
-                if r == ETX || r == ETB {
-                    self.state = State::Crc1;
-                    return;
-                }
-                if r == DEL && blk.raw.len() >= TXTMINLEN + 3 {
-                    // missed the ETX/ETB: the last two stored bytes were actually the CRC
-                    let len = blk.raw.len() - 3;
-                    blk.crc = [blk.raw[len], blk.raw[len + 1]];
-                    blk.raw.truncate(len);
-                    self.finish_block();
-                }
-            }
-            State::Crc1 => {
-                self.blk.as_mut().unwrap().crc[0] = r;
-                self.state = State::Crc2;
-            }
-            State::Crc2 => {
-                self.blk.as_mut().unwrap().crc[1] = r;
-                self.state = State::End;
-            }
-            State::End => self.finish_block(), // r should be DEL; ignored if not
-        }
-    }
-
-    /// acars.c SYNC state: expect '+' '*' SYN SYN, then SOH.
-    fn handle_sync(&mut self, r: u8) {
-        match self.count {
-            0 => {
-                if r != (0x2b | 0x80) {
-                    return self.reset_acars();
-                }
-            }
-            1 => {
-                if r != 0x2a {
-                    return self.reset_acars();
-                }
-            }
-            2 => {
-                if r != SYN {
-                    return self.reset_acars();
-                }
-            }
-            3 => {
-                if r != SYN {
-                    return self.reset_acars();
-                }
-                self.state = State::Soh1;
-            }
-            _ => return self.reset_acars(),
-        }
-        self.count += 1;
-    }
-
-    /// Parity + CRC check (acars.c blk_thread) and, if good, format the message.
-    fn finish_block(&mut self) {
-        let blk = self.blk.take();
-        self.reset_acars();
-        let Some(mut blk) = blk else { return };
-        if blk.raw.len() < TXTMINLEN {
+    /// A byte of a block (what acars.c's state machine does after the header). The block ends
+    /// at an ETX/ETB (to within a bit error) and the two CRC bytes after it.
+    fn byte(&mut self, r: u8) {
+        self.body.push(r);
+        let n = self.body.len();
+        if n > TXTMAXLEN + 3 {
+            self.state = State::Search;
             return;
         }
-
-        // force STX/ETX on the SOT byte (acars.c)
-        blk.raw[12] &= ETX | STX;
-        blk.raw[12] |= ETX & STX;
-
-        let pn = blk.raw.iter().filter(|&&b| !parity8(b)).count();
-
-        let mut crc = 0u16;
-        for &b in &blk.raw {
-            crc = update_crc16(crc, b);
+        if (r & 0x7f == ETX & 0x7f || r & 0x7f == ETB & 0x7f) && n > 12 && self.ends.len() < 2 {
+            self.ends.push(n - 1);
         }
-        crc = update_crc16(crc, blk.crc[0]);
-        crc = update_crc16(crc, blk.crc[1]);
-
-        if pn != 0 || crc != 0 {
-            return; // no FEC in the original port: reject
-        }
-
-        let raw: Vec<u8> = blk.raw.iter().map(|b| b & 0x7f).collect();
-        self.messages.push(format_acars(&raw, blk.lvl, blk.nf));
-    }
-
-    /// End of transmission: a block waiting only for its trailing DEL is complete.
-    fn finish_pending(&mut self) {
-        if self.state == State::End {
-            self.finish_block();
+        let Some(&end) = self.ends.iter().find(|&&e| e + 3 == n) else { return };
+        if let Some((raw, errors)) = check_block(&self.body, &self.rel, end) {
+            let raw: Vec<u8> = raw.iter().map(|b| b & 0x7f).collect();
+            let mut m = format_acars(&raw, self.lvl, self.nf);
+            m.errors = errors;
+            self.messages.push(m);
+            self.state = State::Search;
+        } else if self.ends.len() == 2 && Some(&end) == self.ends.last() {
+            self.state = State::Search;
         }
     }
 }
@@ -533,16 +639,11 @@ impl Resampler {
     }
 }
 
-/// One phase candidate: resampler plus demodulator.
-struct Candidate {
-    rs: Resampler,
-    ch: Channel,
-}
-
 /// Streaming ACARS decoder. Feed it the AM envelope (carrier removed, roughly zero-mean).
 pub struct Acars {
     sample_rate: f64,
-    cands: Vec<Candidate>,
+    rs: Resampler,
+    cands: Vec<Channel>,
     dc: f64,
     dc_alpha: f64,
     first: bool,
@@ -554,6 +655,7 @@ impl Acars {
     pub fn new(sample_rate: f64) -> Self {
         let mut a = Acars {
             sample_rate,
+            rs: Resampler::new(sample_rate, 0.0),
             cands: Vec::new(),
             dc: 0.0,
             dc_alpha: 1.0 / (DC_TAU * sample_rate),
@@ -566,10 +668,8 @@ impl Acars {
     }
 
     fn reset(&mut self) {
-        self.cands = PHASES
-            .iter()
-            .map(|&p| Candidate { rs: Resampler::new(self.sample_rate, p), ch: Channel::new() })
-            .collect();
+        self.rs = Resampler::new(self.sample_rate, 0.0);
+        self.cands = (0..PHASES).map(|k| Channel::at_phase(k as f64 * 2.0 * PI / PHASES as f64)).collect();
         self.first = true;
         self.dc = 0.0;
     }
@@ -584,10 +684,12 @@ impl Acars {
             }
             self.dc += (x as f64 - self.dc) * self.dc_alpha;
             let v = (x as f64 - self.dc) as f32;
-            for c in self.cands.iter_mut() {
-                let Candidate { rs, ch } = c;
-                rs.push(v, |e| ch.demod_sample(e));
-            }
+            let cands = &mut self.cands;
+            self.rs.push(v, |e| {
+                for c in cands.iter_mut() {
+                    c.demod_sample(e);
+                }
+            });
             self.total += 1;
             self.collect(out);
         }
@@ -595,9 +697,6 @@ impl Acars {
 
     /// The transmission ended: emit anything pending, reset for the next.
     pub fn flush(&mut self, out: &mut Vec<Message>) {
-        for c in self.cands.iter_mut() {
-            c.ch.finish_pending();
-        }
         self.collect(out);
         self.reset();
         self.recent.clear();
@@ -607,10 +706,10 @@ impl Acars {
         let window = (DEDUPE_S * self.sample_rate) as u64;
         let total = self.total;
         for c in self.cands.iter_mut() {
-            if c.ch.messages.is_empty() {
+            if c.messages.is_empty() {
                 continue;
             }
-            for m in c.ch.messages.drain(..) {
+            for m in c.messages.drain(..) {
                 self.recent.retain(|(t, _)| total - t <= window);
                 if self.recent.iter().any(|(_, r)| r.same_content(&m)) {
                     continue;

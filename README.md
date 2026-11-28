@@ -19,15 +19,18 @@ Tested on the air near DCA (one RTL-SDR, the four frequencies above): 27 calls i
 were kept with their messages, among them position reports, engine trend reports, and the ground
 station's squitter. `tests/air` holds taps from that session.
 
-- Bursts under about 10 dB over the noise mostly don't decode.
-- A strong burst can fail by where its stream starts (9 of 12 start offsets decode:
-  `a_strong_burst_decodes_whatever_its_start`, ignored).
-- No error correction: a block whose parity or CRC fails is dropped, as in acarsdec.
+- On acarsdec's own sample it gives exactly acarsdec's 7 messages. Of the 9 bursts in
+  `tests/air` it decodes 7 (acarsdec's method: 4); the other two are about 2 dB over the noise.
+- Beyond acarsdec: the header is found bit by bit (a few bits wrong allowed) with the loop
+  running from the start, eight demodulators start a phase apart, and a block that fails its
+  checks is repaired, first as acarsdec does (1–3 bad bytes, a CRC byte), then by flipping
+  its least reliable bits by the matched filter (at most 64 tries, the result must look like
+  a message). `errors` is the bits flipped.
 
 ## Developing
 
 ```bash
-cargo test
+cargo test                       # TEST_CAPTURES=<folder> holding acarsdec's test.wav split by channel
 cargo run --release --example decode -- tap.am.envelope.wav …   # messages in saved taps
 ```
 

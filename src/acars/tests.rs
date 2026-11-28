@@ -370,3 +370,131 @@ fn real_capture_if_present() {
     let msgs = decode_all(rate, &samples, 4096);
     assert!(!msgs.is_empty(), "no messages decoded from {path}");
 }
+
+/// What check_block is given: the bytes after the header, the CRC bytes and the end mark's place.
+fn block_of(f: &Fields) -> (Vec<u8>, usize) {
+    let frame = encode_frame(f, 0);
+    let body = frame[5..frame.len() - 1].to_vec();
+    let end = body.len() - 3;
+    (body, end)
+}
+
+#[test]
+fn a_block_as_received_needs_no_repair() {
+    let (body, end) = block_of(&MSG);
+    let rel = vec![1.0; body.len() * 8];
+    let (raw, errors) = check_block(&body, &rel, end).unwrap();
+    assert_eq!((raw, errors), (body[..=end].to_vec(), 0));
+}
+
+#[test]
+fn acarsdecs_single_bit_fixes() {
+    let (body, end) = block_of(&MSG);
+    let rel = vec![1.0; body.len() * 8];
+    // the bad-parity byte is found and its bit flipped back, wherever the reliability points
+    let mut one = body.clone();
+    one[20] ^= 0x10;
+    assert_eq!(check_block(&one, &rel, end), Some((body[..=end].to_vec(), 1)));
+    // three of them
+    let mut three = body.clone();
+    for (k, b) in [(3, 0x01), (15, 0x40), (30, 0x04)] {
+        three[k] ^= b;
+    }
+    assert_eq!(check_block(&three, &rel, end), Some((body[..=end].to_vec(), 3)));
+    // a flipped bit in a CRC byte leaves the text alone
+    let mut crc = body.clone();
+    crc[end + 1] ^= 0x20;
+    assert_eq!(check_block(&crc, &rel, end), Some((body[..=end].to_vec(), 1)));
+    // two flips in one byte keep its parity: the CRC alone says so
+    let mut two = body.clone();
+    two[17] ^= 0x44;
+    assert_eq!(check_block(&two, &rel, end), Some((body[..=end].to_vec(), 2)));
+}
+
+#[test]
+fn the_least_reliable_bits_are_flipped_when_there_are_too_many_to_fix_blindly() {
+    let (body, end) = block_of(&MSG);
+    let mut rel = vec![1.0; body.len() * 8];
+    let mut bad = body.clone();
+    for (n, k) in [14usize, 16, 18, 20, 22].into_iter().enumerate() {
+        bad[k] ^= 1 << (n + 1);
+        rel[8 * k + n + 1] = 0.1; // the demod was unsure of each
+    }
+    assert_eq!(check_block(&bad, &rel, end), Some((body[..=end].to_vec(), 5)));
+    // sure of them all, there is nothing to go on
+    assert_eq!(check_block(&bad, &vec![1.0; body.len() * 8], end), None);
+}
+
+#[test]
+fn a_repair_must_still_look_like_acars() {
+    let (mut body, end) = block_of(&MSG);
+    // the aircraft address is made of control characters, and a CRC to match
+    for k in 1..8 {
+        body[k] = with_odd_parity(0x05);
+    }
+    let mut crc = 0u16;
+    for &b in &body[..=end] {
+        crc = update_crc16(crc, b);
+    }
+    body[end + 1] = crc as u8;
+    body[end + 2] = (crc >> 8) as u8;
+    let rel = vec![1.0; body.len() * 8];
+    // as received it passes; with a bit off it is not repaired into that
+    assert!(check_block(&body, &rel, end).is_some());
+    body[3] ^= 0x01;
+    assert_eq!(check_block(&body, &rel, end), None);
+}
+
+#[test]
+fn noise_gives_no_messages() {
+    for (seed, level) in [(1u64, 0.1), (2, 0.3), (3, 1.0), (4, 3.0)] {
+        let mut n = Noise(seed);
+        let env: Vec<f32> = (0..22050 * 5).map(|_| (n.gauss() * level) as f32).collect();
+        let msgs = decode_all(22050.0, &env, 1000);
+        assert!(msgs.is_empty(), "noise at {level}: {msgs:?}");
+    }
+}
+
+#[test]
+fn noise_with_an_unmodulated_carrier_gives_no_messages() {
+    for (seed, level) in [(5u64, 0.1), (6, 0.3), (7, 1.0)] {
+        let mut n = Noise(seed);
+        // a steady mark tone (all ones) and a steady space tone, each with noise on it
+        for tone in [2400.0, 1200.0] {
+            let env: Vec<f32> = (0..22050 * 5)
+                .map(|i| (0.9 * (2.0 * PI * tone * i as f64 / 22050.0).sin() + n.gauss() * level) as f32)
+                .collect();
+            let msgs = decode_all(22050.0, &env, 1000);
+            assert!(msgs.is_empty(), "{tone} Hz with noise at {level}: {msgs:?}");
+        }
+    }
+}
+
+/// acarsdec's own sample (four channels of a recording, with what acarsdec printed):
+/// TEST_CAPTURES names the folder with acars-test-ch1.wav to ch4.
+#[test]
+fn acarsdecs_sample_gives_what_acarsdec_gave() {
+    let dir = std::env::var("TEST_CAPTURES").unwrap_or_default();
+    if !std::path::Path::new(&format!("{dir}/acars-test-ch1.wav")).exists() {
+        eprintln!("skipping: no acarsdec sample in {dir:?}");
+        return;
+    }
+    let heard = |ch: u32| -> Vec<(char, String, String, String, Option<char>, String, String)> {
+        let data = std::fs::read(format!("{dir}/acars-test-ch{ch}.wav")).unwrap();
+        let rate = u32::from_le_bytes(data[24..28].try_into().unwrap()) as f64;
+        let samples: Vec<f32> = data[44..].chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect();
+        decode_all(rate, &samples, 4096)
+            .into_iter()
+            .map(|m| (m.mode, m.registration, m.flight, m.label, m.ack, m.message_no, m.text))
+            .collect()
+    };
+    let one = |mode, reg: &str, flight: &str, label: &str, ack, no: &str| (mode, reg.to_string(), flight.to_string(), label.to_string(), ack, no.to_string());
+    let strip = |v: Vec<(char, String, String, String, Option<char>, String, String)>| v.into_iter().map(|(a, b, c, d, e, f, _)| (a, b, c, d, e, f)).collect::<Vec<_>>();
+
+    let ch1 = heard(1);
+    assert!(ch1[0].6.starts_with("#DFB"), "{:?}", ch1[0].6);
+    assert_eq!(strip(ch1), [one('G', "F-GTAE", "AF7728", "H1", None, "D65C"), one('x', "LN-DYY", "", "_d", Some('5'), "")]);
+    assert_eq!(strip(heard(2)), [one('E', "PH-BXR", "KL1681", "5V", None, "S53A"), one('E', "LN-DYY", "DY083J", "Q0", None, "S47A")]);
+    assert_eq!(strip(heard(3)), [one('2', "G-DBCK", "BA031T", "_d", Some('W'), "S64A"), one('E', "G-DBCK", "BA031T", "Q0", None, "S63A")]);
+    assert_eq!(strip(heard(4)), [one('2', "LN-DYY", "DY083J", "Q0", None, "S46A")]);
+}
