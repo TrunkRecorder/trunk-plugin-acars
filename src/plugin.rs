@@ -99,7 +99,7 @@ fn message(m: Message) -> AcarsMessage {
 mod tests {
     use super::*;
     use crate::acars::tests::{MSG, envelope_at, signs_for};
-    use trunk_recorder_plugin::{HostMessage, ProductData, testing};
+    use trunk_recorder_plugin::{HostMessage, ProductData, VoiceMode, testing};
 
     /// A message on the tap, in chunks at the tap's rate and scale: a product of the call.
     #[test]
@@ -126,7 +126,7 @@ mod tests {
                 call_id: Some(12),
                 talkgroup: None,
                 unit: None,
-                voice_mode: "am".into(),
+                voice_mode: Some(VoiceMode::Am),
                 decrypted: false,
                 time: 500.0,
                 data: TapData::Pcm { rate: 22_050, samples: p.to_vec() },
