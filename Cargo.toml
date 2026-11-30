@@ -1,6 +1,6 @@
 [package]
 name = "acars"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Decodes ACARS messages from airband data channels."
 authors = ["Luke Berndt <lukekb@gmail.com>"]
@@ -12,7 +12,7 @@ publish = false
 name = "trunk_plugin_acars"
 
 [dependencies]
-trunk-recorder-plugin = "0.18.0"
+trunk-recorder-plugin = "0.19.0"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
