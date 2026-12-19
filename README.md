@@ -12,7 +12,7 @@ nothing decoded isn't kept.
 
 ## Status
 
-Needs Trunk Recorder Pro newer than v0.5.3 (plugin SDK 0.19).
+Needs Trunk Recorder Pro 0.8.0 or later (plugin API 2, SDK 0.24.0).
 
 Tested on the air near DCA (one RTL-SDR, the four frequencies above): 27 calls in six minutes
 were kept with their messages, among them position reports, engine trend reports, and the ground
